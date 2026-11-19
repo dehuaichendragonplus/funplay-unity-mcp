@@ -20,6 +20,9 @@ namespace Funplay.Editor.MCP.Server
         private const int DetachTimeoutMs = 750;
         private const int ReconnectBackoffMs = 500;
         private const int RequestExecutionTimeoutSeconds = 300;
+        private const int MaxConcurrentRequests = 16;
+
+        private readonly SemaphoreSlim _inFlight = new SemaphoreSlim(MaxConcurrentRequests, MaxConcurrentRequests);
 
         private readonly int _port;
         private readonly string _token;
@@ -98,6 +101,21 @@ namespace Funplay.Editor.MCP.Server
         {
             while (!ct.IsCancellationRequested && _isRunning)
             {
+                // Handle requests concurrently, like the direct HTTP transport does per connection. Awaiting each
+                // one here would let a single bounded wait (get_task wait_seconds, up to 30s) hold every other
+                // client's call -- with several agents polling, a trivial read could queue for minutes. The broker
+                // tracks each dispatched request by id, so several may be in flight for one session. A slot is
+                // taken before pulling so the broker keeps requests queued rather than handing over ones that
+                // could not start yet.
+                try
+                {
+                    await _inFlight.WaitAsync(ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+
                 BrokerPullResult pull;
                 try
                 {
@@ -105,31 +123,44 @@ namespace Funplay.Editor.MCP.Server
                 }
                 catch (OperationCanceledException)
                 {
+                    _inFlight.Release();
                     break;
                 }
                 catch (Exception)
                 {
+                    _inFlight.Release();
                     await DelaySafe(ReconnectBackoffMs, ct);
                     continue;
                 }
 
                 if (pull == null)
+                {
+                    _inFlight.Release();
                     continue;
+                }
 
-                try
-                {
-                    await HandleAndPushAsync(pull, ct);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-                catch (Exception ex)
-                {
-                    // Never let a single bad request kill the poll loop -- that would
-                    // leave the broker queueing requests with nobody pulling them.
-                    Debug.LogError("[Funplay MCP Server] Broker request handling failed: " + ex.Message);
-                }
+                _ = HandleConcurrentlyAsync(pull, ct);
+            }
+        }
+
+        private async Task HandleConcurrentlyAsync(BrokerPullResult pull, CancellationToken ct)
+        {
+            try
+            {
+                await HandleAndPushAsync(pull, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                // Stopping: the broker hands unanswered requests to the next Unity session.
+            }
+            catch (Exception ex)
+            {
+                // Never let a single bad request surface as an unobserved fault; the poll loop keeps pulling.
+                Debug.LogError("[Funplay MCP Server] Broker request handling failed: " + ex.Message);
+            }
+            finally
+            {
+                _inFlight.Release();
             }
         }
 
