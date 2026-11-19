@@ -489,7 +489,7 @@ namespace Funplay.Editor.MCP.Server
             }
         }
 
-        private static string ResolveCompiler(string mono)
+        internal static string ResolveCompiler(string mono)
         {
             var monoBin = Path.GetDirectoryName(mono);
             if (string.IsNullOrEmpty(monoBin))

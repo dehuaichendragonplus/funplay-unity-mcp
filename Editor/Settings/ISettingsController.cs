@@ -35,6 +35,16 @@ namespace Funplay.Editor.Settings
         string MCPBrokerMonoPath { get; set; }
 
         /// <summary>
+        /// Where run_tests runs when the caller does not pick a runner: "editor" (this Editor's Test Runner only, one
+        /// run at a time, occupies the main thread) or "hybrid" (queued and merged; tests that do not need the engine
+        /// run in parallel out-of-process hosts, the rest in this Editor). Defaults to "editor".
+        /// </summary>
+        string TestRunnerDefault { get; set; }
+
+        /// <summary>Concurrent out-of-process test hosts for the hybrid runner. 0 = automatic (CPU cores - 2, max 8).</summary>
+        int HybridTestHostParallelism { get; set; }
+
+        /// <summary>
         /// Entry name this project last wrote into the given client target's config (Claude Code,
         /// Cursor, Codex, ...). Recorded per target: one shared slot broke retirement for every
         /// target except the first one re-configured after a rename, orphaning stale entries the

@@ -1,0 +1,109 @@
+// Copyright (C) Funplay. Licensed under MIT.
+// Out-of-process NUnit host for the hybrid test runner. Compiled on demand with the Unity-bundled
+// Mono compiler and run with the Unity-bundled Mono runtime, so it loads the very assemblies the
+// Editor compiled (Library/ScriptAssemblies) and the very NUnit build Unity ships.
+//
+// Usage: mono test-host.exe --asm <test assembly> --index <name\tpath lines> --filter-file <nunit filter xml>
+//                           --out <results xml> --cwd <project root> --datapath <Assets path> --log <file>
+// Writes <out> (NUnit results), <out>.errors (tests that logged errors/exceptions), then <out>.done.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using NUnit.Framework.Api;
+
+internal static class FunplayTestHost
+{
+    private static readonly Dictionary<string, string> Index = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+    private static int Main(string[] args)
+    {
+        CloseInheritedSockets();
+        string assembly = null, index = null, filterFile = null, output = null, cwd = null, dataPath = null, log = null;
+        for (var i = 0; i + 1 < args.Length; i += 2)
+        {
+            switch (args[i])
+            {
+                case "--asm": assembly = args[i + 1]; break;
+                case "--index": index = args[i + 1]; break;
+                case "--filter-file": filterFile = args[i + 1]; break;
+                case "--out": output = args[i + 1]; break;
+                case "--cwd": cwd = args[i + 1]; break;
+                case "--datapath": dataPath = args[i + 1]; break;
+                case "--log": log = args[i + 1]; break;
+            }
+        }
+        if (assembly == null || index == null || output == null)
+        {
+            Console.Error.WriteLine("usage: --asm <dll> --index <file> --out <xml> [--filter-file <xml>] [--cwd <dir>]");
+            return 2;
+        }
+
+        // The Editor starts the host without redirected streams (on Windows that is the only way not to hand it
+        // every inheritable Editor handle), so the host writes its own log.
+        if (!string.IsNullOrEmpty(log))
+        {
+            var writer = new StreamWriter(log, true) { AutoFlush = true };
+            Console.SetOut(writer);
+            Console.SetError(writer);
+        }
+        if (!string.IsNullOrEmpty(dataPath)) Environment.SetEnvironmentVariable("FUNPLAY_TEST_HOST_DATAPATH", dataPath);
+
+        foreach (var line in File.ReadAllLines(index))
+        {
+            var tab = line.IndexOf('\t');
+            if (tab <= 0) continue;
+            var name = line.Substring(0, tab);
+            if (!Index.ContainsKey(name)) Index[name] = line.Substring(tab + 1);
+        }
+        AppDomain.CurrentDomain.AssemblyResolve += (sender, e) =>
+        {
+            string path;
+            return Index.TryGetValue(new AssemblyName(e.Name).Name, out path) && File.Exists(path) ? Assembly.LoadFrom(path) : null;
+        };
+
+        // Inside the Editor every compiled assembly is already loaded; some tests scan the AppDomain.
+        foreach (var dll in Directory.GetFiles(Path.GetDirectoryName(Path.GetFullPath(assembly)), "*.dll"))
+        {
+            try { Assembly.LoadFrom(dll); } catch { }
+        }
+
+        if (!string.IsNullOrEmpty(cwd)) Directory.SetCurrentDirectory(cwd);
+        var filter = string.IsNullOrEmpty(filterFile) ? "<filter/>" : File.ReadAllText(filterFile);
+        var controller = new FrameworkController(Path.GetFullPath(assembly), "host", new Dictionary<string, object>());
+        controller.LoadTests();
+        var xml = controller.RunTests(filter);
+
+        File.WriteAllText(output, xml);
+        File.WriteAllLines(output + ".errors", FunplayTestHostShims.SnapshotLoggedErrors());
+        File.WriteAllText(output + ".done", "ok");
+        return 0;
+    }
+
+    // Mono and CoreCLR editors can hand their descriptors (including the MCP port) to children.
+    private static void CloseInheritedSockets()
+    {
+        if (Path.DirectorySeparatorChar == '\\' || !Directory.Exists("/dev/fd")) return;
+        try
+        {
+            var address = new byte[256];
+            foreach (var entry in Directory.GetFileSystemEntries("/dev/fd"))
+            {
+                int fd;
+                if (!int.TryParse(Path.GetFileName(entry), out fd) || fd <= 2) continue;
+                var length = address.Length;
+                if (getsockname(fd, address, ref length) == 0) close(fd);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int getsockname(int fd, byte[] address, ref int length);
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int close(int fd);
+}

@@ -2,6 +2,9 @@
 using System;
 using System.Collections.Generic;
 using DescriptionAttribute = System.ComponentModel.DescriptionAttribute;
+using Funplay.Editor.DI;
+using Funplay.Editor.Services.HybridTests;
+using Funplay.Editor.Settings;
 using Funplay.Editor.Tools.Helpers;
 using Funplay.Editor.State;
 using Newtonsoft.Json.Linq;
@@ -25,14 +28,23 @@ namespace Funplay.Editor.Tools.Builtins
         private const string ActiveJobKey = "Funplay.TestRunner.ActiveJob";
 
         [Description("Run Unity Test Runner tests (EditMode or PlayMode) asynchronously. Returns a job_id immediately; " +
-                     "use get_task for bounded status waits and results (get_test_job remains compatible). Only one test run can be active at a time (a Unity Test " +
-                     "Runner limitation). PlayMode runs enter Play Mode and trigger domain reloads -- the job state survives " +
-                     "them. Optional filters narrow the run to specific tests, categories, or assemblies.")]
+                     "use get_task for bounded status waits and results (get_test_job remains compatible). " +
+                     "runner='editor' runs everything in this Editor's Test Runner: one run at a time (a Unity limitation), it occupies the " +
+                     "main thread, and PlayMode runs enter Play Mode and trigger domain reloads -- the job state survives them. " +
+                     "runner='hybrid' queues the request: requests queued together are merged, EditMode tests that do not need the engine run " +
+                     "in parallel out-of-process hosts (Unity's bundled Mono loading this Editor's compiled assemblies; no project copy), " +
+                     "and only the rest (engine calls, [UnityTest], error logs, any host failure, all PlayMode) runs in this Editor, whose result wins. " +
+                     "Each caller gets only its own tests. The compiled assemblies are snapshotted when the run starts, so finish editing first. " +
+                     "verify=true (hybrid) also runs every selected test in the Editor and reports host/Editor disagreements. " +
+                     "runner='auto' (default) uses the project's configured default. Optional filters narrow the run to specific tests, " +
+                     "categories, or assemblies.")]
         public static object RunTests(
             [ToolParam("Test mode: 'EditMode' or 'PlayMode'", Required = false)] string mode = "EditMode",
-            [ToolParam("Comma-separated fully qualified test names to run (e.g. 'MyTests.LoginTest.CanLogin')", Required = false)] string test_names = null,
+            [ToolParam("Comma-separated fully qualified test names to run (e.g. 'MyTests.LoginTest.CanLogin'); a fixture or namespace name selects everything below it", Required = false)] string test_names = null,
             [ToolParam("Comma-separated NUnit category names to run", Required = false)] string category_names = null,
-            [ToolParam("Comma-separated test assembly names to run (e.g. 'MyGame.Tests')", Required = false)] string assembly_names = null)
+            [ToolParam("Comma-separated test assembly names to run (e.g. 'MyGame.Tests')", Required = false)] string assembly_names = null,
+            [ToolParam("Where to run: 'auto' (project default), 'editor' (this Editor only) or 'hybrid' (parallel out-of-process hosts + this Editor for the rest)", Required = false)] string runner = "auto",
+            [ToolParam("Hybrid runner only: also run every selected test in the Editor and report host/Editor disagreements", Required = false)] bool verify = false)
         {
             TestMode testMode;
             switch ((mode ?? "EditMode").Trim().ToLowerInvariant())
@@ -43,22 +55,74 @@ namespace Funplay.Editor.Tools.Builtins
                     return Response.Error("INVALID_MODE", new { mode, accepted = new[] { "EditMode", "PlayMode" } });
             }
 
-            var active = LoadJob();
-            if (active != null && active.Value<string>("status") == "running")
+            string resolvedRunner;
+            switch ((runner ?? "auto").Trim().ToLowerInvariant())
             {
-                return Response.Error("TESTS_ALREADY_RUNNING", new
+                case "":
+                case "auto": resolvedRunner = DefaultRunner(); break;
+                case "editor": resolvedRunner = "editor"; break;
+                case "hybrid": resolvedRunner = "hybrid"; break;
+                default:
+                    return Response.Error("INVALID_RUNNER", new { runner, accepted = new[] { "auto", "editor", "hybrid" } });
+            }
+
+            if (resolvedRunner == "hybrid")
+            {
+                var filterSpec = new HybridTestFilter
                 {
-                    job_id = active.Value<string>("jobId"),
-                    hint = "Read get_task with kind=tests and this job_id as task_id; cancel_test_run remains an explicit control action."
-                });
+                    testNames = HybridTestPlan.SplitList(test_names),
+                    categoryNames = HybridTestPlan.SplitList(category_names),
+                    assemblyNames = HybridTestPlan.SplitList(assembly_names)
+                };
+                var request = HybridTestScheduler.Enqueue(testMode.ToString(), filterSpec, verify);
+                var queued = HybridTestScheduler.Describe(request.id);
+                return TaskStatusService.Observe("tests", Response.Success(
+                    $"Test run queued ({testMode}, hybrid runner). Use get_task with data.task.task_id for bounded waits; " +
+                    "requests queued together share one run and each gets its own results.",
+                    new { job_id = request.id, mode = testMode.ToString(), runner = "hybrid", status = "queued", phase = "queued", queuePosition = queued?["queuePosition"] }));
             }
 
             var filter = new Filter { testMode = testMode };
             if (!string.IsNullOrWhiteSpace(test_names)) filter.testNames = SplitList(test_names);
             if (!string.IsNullOrWhiteSpace(category_names)) filter.categoryNames = SplitList(category_names);
             if (!string.IsNullOrWhiteSpace(assembly_names)) filter.assemblyNames = SplitList(assembly_names);
+            var jobId = StartEditorRun(filter, null, out var startError, out var errorPayload);
+            if (jobId == null)
+                return errorPayload ?? Response.Error("TEST_RUN_FAILED", new { error = startError });
+
+            return TaskStatusService.Observe("tests", Response.Success(
+                $"Test run started ({testMode}). Use get_task with data.task.task_id for bounded waits; PlayMode runs can reload the domain.",
+                new { job_id = jobId, mode = testMode.ToString() }));
+        }
+
+        /// <summary>
+        /// Starts a run in this Editor's Test Runner and tracks it in the single active-job slot. When
+        /// <paramref name="resultsPath"/> is set, the full NUnit result XML is written there on completion (the hybrid
+        /// runner splits it per request). Returns the job id, or null with an error.
+        /// </summary>
+        internal static string StartEditorRun(Filter filter, string resultsPath, out string error) =>
+            StartEditorRun(filter, resultsPath, out error, out _);
+
+        private static string StartEditorRun(Filter filter, string resultsPath, out string error, out object errorPayload)
+        {
+            error = null;
+            errorPayload = null;
+            var active = LoadJob();
+            if (active != null && active.Value<string>("status") == "running")
+            {
+                error = "TESTS_ALREADY_RUNNING";
+                errorPayload = Response.Error("TESTS_ALREADY_RUNNING", new
+                {
+                    job_id = active.Value<string>("jobId"),
+                    hint = "Read get_task with kind=tests and this job_id as task_id; cancel_test_run remains an explicit control action. " +
+                           "runner='hybrid' queues instead of failing."
+                });
+                return null;
+            }
+
             var hasFilters =
                 (filter.testNames != null && filter.testNames.Length > 0) ||
+                (filter.groupNames != null && filter.groupNames.Length > 0) ||
                 (filter.categoryNames != null && filter.categoryNames.Length > 0) ||
                 (filter.assemblyNames != null && filter.assemblyNames.Length > 0);
 
@@ -70,7 +134,9 @@ namespace Funplay.Editor.Tools.Builtins
             }
             catch (Exception ex)
             {
-                return ToolResultFormatter.Exception(ex);
+                error = ex.Message;
+                errorPayload = ToolResultFormatter.Exception(ex);
+                return null;
             }
 
             var now = FormatTimestamp(DateTime.Now);
@@ -78,17 +144,15 @@ namespace Funplay.Editor.Tools.Builtins
             {
                 ["jobId"] = guid,
                 ["status"] = "running",
-                ["mode"] = testMode.ToString(),
+                ["mode"] = filter.testMode.ToString(),
                 ["startedAt"] = now,
                 ["lastActivityAt"] = now,
                 ["testsCompleted"] = 0,
                 ["hasFilters"] = hasFilters
             };
+            if (!string.IsNullOrEmpty(resultsPath)) job["resultsPath"] = resultsPath;
             SaveJob(job);
-
-            return TaskStatusService.Observe("tests", Response.Success(
-                $"Test run started ({testMode}). Use get_task with data.task.task_id for bounded waits; PlayMode runs can reload the domain.",
-                new { job_id = guid, mode = testMode.ToString() }));
+            return guid;
         }
 
         [Description("Get the status and results of a test run started by run_tests. While running, reports progress; " +
@@ -100,6 +164,9 @@ namespace Funplay.Editor.Tools.Builtins
         public static object GetTestJob(
             [ToolParam("Job id returned by run_tests. Omit to query the most recent run.", Required = false)] string job_id = null)
         {
+            if (HybridTestScheduler.Owns(job_id))
+                return Response.Success($"Test job {HybridTestScheduler.Describe(job_id).Value<string>("status")}.", HybridTestScheduler.Describe(job_id));
+
             var job = LoadJob();
             if (job == null)
                 return Response.Error("NO_TEST_JOB", new { hint = "Call run_tests first. Job state is cleared when the editor quits." });
@@ -183,6 +250,11 @@ namespace Funplay.Editor.Tools.Builtins
         public static object CancelTestRun(
             [ToolParam("Job id returned by run_tests. Omit to cancel the most recent run.", Required = false)] string job_id = null)
         {
+            if (HybridTestScheduler.Owns(job_id))
+                return HybridTestScheduler.Cancel(job_id)
+                    ? Response.Success($"Test run {job_id} cancelled.")
+                    : (object)Response.Error("CANCEL_FAILED", new { job_id, hint = "The run has already finished or was cancelled." });
+
             var job = LoadJob();
             if (job == null)
                 return Response.Error("NO_TEST_JOB");
@@ -222,6 +294,18 @@ namespace Funplay.Editor.Tools.Builtins
             return cancelled
                 ? Response.Success($"Test run {guid} cancelled.")
                 : (object)Response.Error("CANCEL_FAILED", new { job_id = guid, hint = "The run may have already finished." });
+        }
+
+        internal static bool IsEditorPlayModeRunActive()
+        {
+            var job = LoadJob();
+            return job != null && job.Value<string>("status") == "running" && job.Value<string>("mode") == "PlayMode";
+        }
+
+        private static string DefaultRunner()
+        {
+            var settings = RootScopeServices.Services?.GetService(typeof(ISettingsController)) as ISettingsController;
+            return SettingsController.NormalizeTestRunner(settings?.TestRunnerDefault);
         }
 
         // -------- Job persistence (survives domain reloads, cleared on editor quit) --------
@@ -357,6 +441,21 @@ namespace Funplay.Editor.Tools.Builtins
                 job["totalTests"] = finalTotal;
                 job["durationSeconds"] = Math.Round(result.Duration, 2);
                 job["failures"] = failures;
+                var resultsPath = job.Value<string>("resultsPath");
+                if (!string.IsNullOrEmpty(resultsPath))
+                {
+                    try
+                    {
+                        // ToXml() returns NUnit's TNode; this assembly does not reference NUnit, so go through reflection.
+                        var node = typeof(ITestResultAdaptor).GetMethod("ToXml")?.Invoke(result, null);
+                        var xml = node?.GetType().GetProperty("OuterXml")?.GetValue(node) as string;
+                        if (xml != null) System.IO.File.WriteAllText(resultsPath, xml);
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.LogWarning("[Funplay Tests] Could not write test results to " + resultsPath + ": " + ex.Message);
+                    }
+                }
                 TestRunnerFunctions.SaveJob(job);
             }
 

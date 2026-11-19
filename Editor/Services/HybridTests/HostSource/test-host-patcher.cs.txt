@@ -1,0 +1,62 @@
+// Copyright (C) Funplay. Licensed under MIT.
+// Writes a copy of UnityEngine.CoreModule.dll whose environment queries call FunplayTestHostShims instead
+// of native code. Uses the Editor's own Unity.Cecil.dll; the Unity installation is never modified.
+//
+// Usage: mono test-host-patcher.exe <UnityEngine.CoreModule.dll> <FunplayTestHostShims.dll> <output.dll>
+// Prints one "patched <Type>::<Method>" line per rewritten method and "missing <Type>::<Method>" for targets
+// this Unity version does not have (those calls simply stay native and route tests back to the Editor).
+using System;
+using System.IO;
+using System.Linq;
+using Mono.Cecil;
+using Mono.Cecil.Cil;
+
+internal static class FunplayTestHostPatcher
+{
+    private static int Main(string[] args)
+    {
+        if (args.Length != 3)
+        {
+            Console.Error.WriteLine("usage: <CoreModule.dll> <shims.dll> <output.dll>");
+            return 2;
+        }
+
+        var resolver = new DefaultAssemblyResolver();
+        resolver.AddSearchDirectory(Path.GetDirectoryName(Path.GetFullPath(args[0])));
+        resolver.AddSearchDirectory(Path.GetDirectoryName(Path.GetFullPath(args[1])));
+        var core = AssemblyDefinition.ReadAssembly(args[0], new ReaderParameters { AssemblyResolver = resolver });
+        var shimType = AssemblyDefinition.ReadAssembly(args[1]).MainModule.GetType("FunplayTestHostShims");
+        var module = core.MainModule;
+
+        Func<string, MethodReference> shim = name => module.ImportReference(shimType.Methods.First(m => m.Name == name));
+
+        Replace(module, "UnityEngine.Application", "get_dataPath", il => { il.Emit(OpCodes.Call, shim("DataPath")); il.Emit(OpCodes.Ret); });
+        Replace(module, "UnityEngine.Application", "get_isPlaying", il => { il.Emit(OpCodes.Ldc_I4_0); il.Emit(OpCodes.Ret); });
+        Replace(module, "UnityEngine.Application", "get_isEditor", il => { il.Emit(OpCodes.Ldc_I4_1); il.Emit(OpCodes.Ret); });
+        Replace(module, "UnityEngine.Time", "get_realtimeSinceStartup", il => { il.Emit(OpCodes.Call, shim("RealtimeSinceStartup")); il.Emit(OpCodes.Ret); });
+        Replace(module, "UnityEngine.DebugLogHandler", "LogFormat", il => { il.Emit(OpCodes.Ldarg_1); il.Emit(OpCodes.Call, shim("Log")); il.Emit(OpCodes.Ret); });
+        Replace(module, "UnityEngine.DebugLogHandler", "LogException", il => { il.Emit(OpCodes.Call, shim("LogException")); il.Emit(OpCodes.Ret); });
+
+        core.Write(args[2]);
+        return 0;
+    }
+
+    private static void Replace(ModuleDefinition module, string typeName, string methodName, Action<ILProcessor> emit)
+    {
+        var type = module.GetType(typeName);
+        var methods = type == null ? new MethodDefinition[0] : type.Methods.Where(m => m.Name == methodName).ToArray();
+        if (methods.Length == 0)
+        {
+            Console.WriteLine("missing " + typeName + "::" + methodName);
+            return;
+        }
+        foreach (var method in methods)
+        {
+            method.ImplAttributes &= ~MethodImplAttributes.InternalCall;
+            method.Attributes &= ~MethodAttributes.PInvokeImpl;
+            method.Body = new MethodBody(method);
+            emit(method.Body.GetILProcessor());
+            Console.WriteLine("patched " + typeName + "::" + methodName);
+        }
+    }
+}
