@@ -1,0 +1,55 @@
+// Copyright (C) Funplay. Licensed under MIT.
+// Replacements the patched UnityEngine.CoreModule calls instead of native code inside the test host.
+// Only environment queries whose Editor (EditMode) value is fixed are replaced; anything that could
+// change the behaviour under test stays native, fails in the host, and is re-run in the Editor.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using NUnit.Framework.Internal;
+
+public static class FunplayTestHostShims
+{
+    private static readonly Stopwatch Clock = Stopwatch.StartNew();
+    private static readonly HashSet<string> LoggedErrors = new HashSet<string>();
+
+    public static string DataPath()
+    {
+        return Environment.GetEnvironmentVariable("FUNPLAY_TEST_HOST_DATAPATH");
+    }
+
+    public static float RealtimeSinceStartup()
+    {
+        return (float)Clock.Elapsed.TotalSeconds;
+    }
+
+    // UnityEngine.LogType: Error = 0, Assert = 1, Warning = 2, Log = 3, Exception = 4.
+    // The Unity Test Framework fails a test on an unexpected error log; the host does not re-implement
+    // LogAssert, so such tests are reported back and re-run in the Editor instead.
+    public static void Log(int logType)
+    {
+        if (logType == 0 || logType == 1 || logType == 4) MarkCurrentTest();
+    }
+
+    public static void LogException()
+    {
+        MarkCurrentTest();
+    }
+
+    public static string[] SnapshotLoggedErrors()
+    {
+        lock (LoggedErrors)
+        {
+            var copy = new string[LoggedErrors.Count];
+            LoggedErrors.CopyTo(copy);
+            return copy;
+        }
+    }
+
+    private static void MarkCurrentTest()
+    {
+        var context = TestExecutionContext.CurrentContext;
+        var name = context != null && context.CurrentTest != null ? context.CurrentTest.FullName : null;
+        if (name == null) return;
+        lock (LoggedErrors) LoggedErrors.Add(name);
+    }
+}

@@ -25,6 +25,8 @@ namespace Funplay.Editor.Settings
         private const bool DefaultPluginDebugLoggingEnabled = false;
         private const bool DefaultMCPRecentActivityExpandedByDefault = true;
         private const bool DefaultMCPBrokerModeEnabled = false;
+        internal const string DefaultTestRunner = "editor";
+        internal const string HybridTestRunner = "hybrid";
 
         private readonly string _settingsPath;
         private readonly object _lock = new object();
@@ -299,6 +301,34 @@ namespace Funplay.Editor.Settings
             }
         }
 
+        public string TestRunnerDefault
+        {
+            get
+            {
+                lock (_lock)
+                    return NormalizeTestRunner(_settings.testRunnerDefault);
+            }
+            set
+            {
+                var normalized = NormalizeTestRunner(value);
+                UpdateSettings(data => data.testRunnerDefault = normalized);
+            }
+        }
+
+        public int HybridTestHostParallelism
+        {
+            get
+            {
+                lock (_lock)
+                    return NormalizeParallelism(_settings.hybridTestHostParallelism);
+            }
+            set
+            {
+                var normalized = NormalizeParallelism(value);
+                UpdateSettings(data => data.hybridTestHostParallelism = normalized);
+            }
+        }
+
         public string GetLastClientConfigKey(string targetName)
         {
             if (string.IsNullOrWhiteSpace(targetName))
@@ -464,6 +494,8 @@ namespace Funplay.Editor.Settings
             settings.settingsVersion = CurrentSettingsVersion;
 
             settings.mcpBrokerMonoPath = settings.mcpBrokerMonoPath ?? string.Empty;
+            settings.testRunnerDefault = NormalizeTestRunner(settings.testRunnerDefault);
+            settings.hybridTestHostParallelism = NormalizeParallelism(settings.hybridTestHostParallelism);
             settings.toolExportProfile = NormalizeToolExportProfile(settings.toolExportProfile);
             settings.coreTools = settings.coreToolsCustom ? NormalizeToolNames(settings.coreTools) : null;
             settings.fullTools = settings.fullToolsCustom ? NormalizeToolNames(settings.fullTools) : null;
@@ -493,6 +525,18 @@ namespace Funplay.Editor.Settings
                 settings.mcpRecentActivityExpandedByDefault = DefaultMCPRecentActivityExpandedByDefault;
                 settings.mcpRecentActivityExpansionConfigured = true;
             }
+        }
+
+        internal static string NormalizeTestRunner(string value)
+        {
+            return string.Equals(value?.Trim(), HybridTestRunner, StringComparison.OrdinalIgnoreCase)
+                ? HybridTestRunner
+                : DefaultTestRunner;
+        }
+
+        private static int NormalizeParallelism(int value)
+        {
+            return Math.Max(0, Math.Min(16, value));
         }
 
         private static string NormalizeToolExportProfile(string value)
@@ -548,6 +592,8 @@ namespace Funplay.Editor.Settings
             public bool mcpRecentActivityExpansionConfigured = false;
             public bool mcpBrokerModeEnabled = DefaultMCPBrokerModeEnabled;
             public string mcpBrokerMonoPath = string.Empty;
+            public string testRunnerDefault = DefaultTestRunner;
+            public int hybridTestHostParallelism = 0;
             public List<string> mcpLastClientConfigKeys;
         }
     }
