@@ -283,12 +283,18 @@ namespace Funplay.Editor.Tools.Builtins
                 return ToolResultFormatter.Exception(ex);
             }
 
-            if (cancelled && job.Value<string>("jobId") == guid)
+            if (job.Value<string>("jobId") == guid && job.Value<string>("status") == "running")
             {
-                job["status"] = "cancelled";
+                // Unity answering false means it has no active run with this id: the finish callback was lost
+                // (e.g. across a PlayMode domain reload). Leaving the record "running" would block every later
+                // run and the hybrid queue forever, so release the slot as "lost".
+                job["status"] = cancelled ? "cancelled" : "lost";
                 job.Remove("currentTest");
                 job.Remove("currentTestStartedAt");
                 SaveJob(job);
+                if (!cancelled)
+                    return Response.Success($"Test run {guid} was no longer active in Unity; released its stale record as lost.",
+                        new { job_id = guid, status = "lost" });
             }
 
             return cancelled
