@@ -247,7 +247,7 @@ namespace Funplay.Editor.MCP.Server
 
         private BrokerPullResult PullOnce()
         {
-            var request = (HttpWebRequest)WebRequest.Create(_baseUrl + MCPBrokerProtocol.PullPath);
+            var request = MCPBrokerProtocol.CreateRequest(_port, MCPBrokerProtocol.PullPath);
             request.Method = "GET";
             request.Timeout = PullTimeoutMs;
             request.ReadWriteTimeout = PullTimeoutMs;
@@ -286,7 +286,7 @@ namespace Funplay.Editor.MCP.Server
 
         private void PushOnce(long requestId, string body, string clientContentType = null)
         {
-            var request = (HttpWebRequest)WebRequest.Create(_baseUrl + MCPBrokerProtocol.PushPath);
+            var request = MCPBrokerProtocol.CreateRequest(_port, MCPBrokerProtocol.PushPath);
             request.Method = "POST";
             request.Timeout = PushTimeoutMs;
             request.ReadWriteTimeout = PushTimeoutMs;
@@ -323,7 +323,7 @@ namespace Funplay.Editor.MCP.Server
         {
             try
             {
-                var request = (HttpWebRequest)WebRequest.Create(_baseUrl + path);
+                var request = MCPBrokerProtocol.CreateRequest(_port, path);
                 request.Method = "POST";
                 request.Timeout = timeoutMs;
                 request.ReadWriteTimeout = timeoutMs;

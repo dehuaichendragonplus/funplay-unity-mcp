@@ -18,6 +18,10 @@ namespace Funplay.Editor.MCP.Server
     {
         private const int StartProbeAttempts = 40;
         private const int StartProbeDelayMs = 125;
+        private const int ProbeTimeoutMs = 500;
+        // A broker we already started gets longer, repeated probes: on a loaded machine a healthy one
+        // can miss a single 500 ms window right after a domain reload.
+        private static readonly int[] RecordedProbeTimeoutsMs = { 500, 1000, 2000 };
         private static readonly object Gate = new object();
         private static readonly MCPBrokerRuntimePaths DefaultPaths;
 
@@ -112,9 +116,7 @@ namespace Funplay.Editor.MCP.Server
 
                 if (TryReadState(paths.PidFilePath, out var existing))
                 {
-                    if (existing.Port == port &&
-                        TryProbeBroker(existing.Port, existing.Token, out var health) &&
-                        health.Pid == existing.Pid)
+                    if (existing.Port == port && ProbeRecordedBroker(existing))
                     {
                         return true;
                     }
@@ -128,8 +130,7 @@ namespace Funplay.Editor.MCP.Server
                     // broker down only to fail the re-bind.
                     if (existing.Port != port &&
                         !FunplayFreePortScanner.CanBind(port) &&
-                        TryProbeBroker(existing.Port, existing.Token, out var keptHealth) &&
-                        keptHealth.Pid == existing.Pid)
+                        ProbeRecordedBroker(existing))
                     {
                         actualPort = existing.Port;
                         WarnKeptFallbackOncePerPort(existing.Port, port);
@@ -273,10 +274,16 @@ namespace Funplay.Editor.MCP.Server
         {
             connection = null;
             if (!TryReadState(paths.PidFilePath, out var state) || state.Port != expectedPort)
+            {
+                LastError = LastError ?? "Broker state file is missing or records a different port.";
                 return false;
+            }
 
-            if (!TryProbeBroker(state.Port, state.Token, out var health) || health.Pid != state.Pid)
+            if (!ProbeRecordedBroker(state))
+            {
+                LastError = LastError ?? "Broker (pid=" + state.Pid + ", port=" + state.Port + ") did not answer the health probe.";
                 return false;
+            }
 
             connection = new BrokerConnectionInfo
             {
@@ -327,18 +334,45 @@ namespace Funplay.Editor.MCP.Server
             }
         }
 
+        /// <summary>
+        /// Health check for the broker recorded in the pid file. Only a probe that gets no answer in
+        /// time is retried; a refused connection or a wrong answer (token, protocol, pid) is final.
+        /// Giving up after one slow answer used to drop the editor to an in-process port while the
+        /// healthy broker kept the client-facing port with no backend behind it.
+        /// </summary>
+        private static bool ProbeRecordedBroker(BrokerProcessState state)
+        {
+            foreach (var timeoutMs in RecordedProbeTimeoutsMs)
+            {
+                if (TryProbeBroker(state.Port, state.Token, timeoutMs, out var health, out var timedOut))
+                    return health.Pid == state.Pid;
+
+                if (!timedOut)
+                    return false;
+            }
+
+            return false;
+        }
+
         internal static bool TryProbeBroker(int port, string token, out BrokerHealth health)
         {
+            return TryProbeBroker(port, token, ProbeTimeoutMs, out health, out _);
+        }
+
+        private static bool TryProbeBroker(
+            int port, string token, int timeoutMs, out BrokerHealth health, out bool timedOut)
+        {
             health = null;
+            timedOut = false;
             if (port <= 0 || string.IsNullOrEmpty(token))
                 return false;
 
             try
             {
-                var request = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + MCPBrokerProtocol.HealthPath);
+                var request = MCPBrokerProtocol.CreateRequest(port, MCPBrokerProtocol.HealthPath);
                 request.Method = "GET";
-                request.Timeout = 500;
-                request.ReadWriteTimeout = 500;
+                request.Timeout = timeoutMs;
+                request.ReadWriteTimeout = timeoutMs;
                 request.KeepAlive = false;
                 request.Headers[MCPBrokerProtocol.TokenHeader] = token;
 
@@ -370,6 +404,11 @@ namespace Funplay.Editor.MCP.Server
                            health.Protocol == MCPBrokerProtocol.Version &&
                            health.Pid > 0;
                 }
+            }
+            catch (WebException ex)
+            {
+                timedOut = ex.Status == WebExceptionStatus.Timeout;
+                return false;
             }
             catch
             {
@@ -546,7 +585,7 @@ namespace Funplay.Editor.MCP.Server
         {
             try
             {
-                var request = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + MCPBrokerProtocol.ShutdownPath);
+                var request = MCPBrokerProtocol.CreateRequest(port, MCPBrokerProtocol.ShutdownPath);
                 request.Method = "POST";
                 request.Timeout = 1000;
                 request.ReadWriteTimeout = 1000;

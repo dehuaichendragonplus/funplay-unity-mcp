@@ -1,5 +1,7 @@
 // Copyright (C) Funplay. Licensed under MIT.
 
+using System.Net;
+
 namespace Funplay.Editor.MCP.Server
 {
     internal static class MCPBrokerProtocol
@@ -31,5 +33,19 @@ namespace Funplay.Editor.MCP.Server
         public const string AcceptSseHeader = "X-Funplay-Broker-Accept-SSE";
         public const string ContentTypeHeader = "X-Funplay-Broker-Content-Type";
         public const string ProjectHeader = "X-Funplay-Expected-Project";
+
+        // .NET allows two connections per host by default. The long-poll pull always holds one, so a
+        // single timed-out request whose socket lingers would leave every push waiting for the pull to
+        // expire (25 s per call). Covers the pull, 16 concurrent pushes and a few lingering sockets.
+        internal const int ConnectionLimit = 32;
+
+        /// <summary>Every editor-to-broker request must be created here so the limit always applies.</summary>
+        internal static HttpWebRequest CreateRequest(int port, string path)
+        {
+            var request = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + path);
+            if (request.ServicePoint.ConnectionLimit < ConnectionLimit)
+                request.ServicePoint.ConnectionLimit = ConnectionLimit;
+            return request;
+        }
     }
 }

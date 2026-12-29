@@ -74,6 +74,66 @@ namespace Funplay.Editor
             }
         }
 
+        // A loaded machine can delay a healthy broker past one 500 ms probe. It must be kept: replacing
+        // or abandoning it leaves the client-facing port without a backend.
+        [UnityTest]
+        public IEnumerator BrokerProcess_SlowHealthAnswerKeepsRecordedBroker()
+        {
+            if (UnityEngine.Application.platform == UnityEngine.RuntimePlatform.WindowsEditor)
+                Assert.Ignore("Suspending a process uses POSIX signals.");
+
+            var root = CreateTempRoot();
+            var paths = CreateBrokerPaths(root);
+            var port = GetFreeTcpPort();
+            var pid = 0;
+
+            try
+            {
+                Assume.That(!string.IsNullOrEmpty(MCPBrokerProcessManager.ResolveMono(string.Empty)),
+                    "Unity-bundled Mono is required for broker process tests.");
+
+                Assert.IsTrue(MCPBrokerProcessManager.EnsureRunning(port, string.Empty, paths), MCPBrokerProcessManager.LastError);
+                Assert.IsTrue(MCPBrokerProcessManager.TryGetConnectionInfo(paths, port, out var original));
+                pid = original.Pid;
+
+                var resume = SuspendFor(pid, 900);
+                Assert.IsTrue(MCPBrokerProcessManager.TryGetConnectionInfo(paths, port, out _), MCPBrokerProcessManager.LastError);
+                resume.Wait();
+
+                resume = SuspendFor(pid, 900);
+                Assert.IsTrue(MCPBrokerProcessManager.EnsureRunning(port, string.Empty, paths), MCPBrokerProcessManager.LastError);
+                resume.Wait();
+                Assert.IsTrue(MCPBrokerProcessManager.TryGetConnectionInfo(paths, port, out var kept));
+                Assert.AreEqual(pid, kept.Pid, "The healthy broker was replaced.");
+            }
+            finally
+            {
+                if (pid > 0)
+                    Signal(pid, "CONT");
+                MCPBrokerProcessManager.Stop(paths);
+                DeleteTempRoot(root);
+            }
+
+            yield return null;
+        }
+
+        private static System.Threading.Tasks.Task SuspendFor(int pid, int milliseconds)
+        {
+            Signal(pid, "STOP");
+            return System.Threading.Tasks.Task.Run(() =>
+            {
+                System.Threading.Thread.Sleep(milliseconds);
+                Signal(pid, "CONT");
+            });
+        }
+
+        private static void Signal(int pid, string signal)
+        {
+            using (var process = System.Diagnostics.Process.Start(
+                       new System.Diagnostics.ProcessStartInfo("/bin/kill", "-" + signal + " " + pid) { UseShellExecute = false }))
+                process?.WaitForExit();
+        }
+
         [UnityTest]
         public IEnumerator BrokerProcess_DoesNotAdoptArbitraryOpenPort()
         {
@@ -413,6 +473,82 @@ namespace Funplay.Editor
                 transport?.Dispose();
                 MCPBrokerProcessManager.Stop(paths);
                 DeleteTempRoot(root);
+            }
+        }
+
+        // One lingering connection next to the parked pull used up .NET's default two per host, and
+        // every response then waited for the 25 s pull to expire.
+        [UnityTest]
+        public IEnumerator BrokerTransport_LingeringConnectionDoesNotDelayResponses()
+        {
+            var root = CreateTempRoot();
+            var paths = CreateBrokerPaths(root);
+            var port = GetFreeTcpPort();
+            MCPBrokerClientTransport transport = null;
+            HttpWebRequest lingering = null;
+
+            try
+            {
+                Assume.That(!string.IsNullOrEmpty(MCPBrokerProcessManager.ResolveMono(string.Empty)),
+                    "Unity-bundled Mono is required for broker process tests.");
+
+                Assert.IsTrue(MCPBrokerProcessManager.EnsureRunning(port, string.Empty, paths), MCPBrokerProcessManager.LastError);
+                Assert.IsTrue(MCPBrokerProcessManager.TryGetConnectionInfo(paths, port, out var connection));
+
+                var held = new TaskCompletionSource<bool>();
+                transport = new MCPBrokerClientTransport(port, connection.Token);
+                transport.OnRequestReceived += (request, sendResponse) =>
+                {
+                    if (request.Method == "hold")
+                        held.TrySetResult(true);
+                    else
+                        sendResponse(CreateToolTextResponse(request.Id, "answered"));
+                };
+                var start = transport.StartAsync();
+                yield return WaitForTask(start);
+                Assert.IsTrue(start.Result);
+
+                lingering = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + "/");
+                lingering.Method = "POST";
+                var body = Encoding.UTF8.GetBytes("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hold\"}");
+                var send = Task.Run(() =>
+                {
+                    using (var stream = lingering.GetRequestStream())
+                        stream.Write(body, 0, body.Length);
+                    lingering.BeginGetResponse(_ => { }, null);
+                });
+                yield return WaitForTask(send);
+                yield return WaitForTask(held.Task);
+
+                for (var i = 0; i < 3; i++)
+                {
+                    var call = Task.Run(() => SendRawRpc(port, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"));
+                    yield return WaitForTask(call, 5f);
+                    StringAssert.Contains("answered", call.Result);
+                }
+            }
+            finally
+            {
+                lingering?.Abort();
+                transport?.Dispose();
+                MCPBrokerProcessManager.Stop(paths);
+                DeleteTempRoot(root);
+            }
+        }
+
+        // A plain socket, so the client side does not share the editor's per-host connection limit.
+        private static string SendRawRpc(int port, string body)
+        {
+            using (var client = new TcpClient())
+            {
+                client.Connect(IPAddress.Loopback, port);
+                var stream = client.GetStream();
+                var bytes = Encoding.UTF8.GetBytes(
+                    "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
+                    Encoding.UTF8.GetByteCount(body) + "\r\nConnection: close\r\n\r\n" + body);
+                stream.Write(bytes, 0, bytes.Length);
+                using (var reader = new StreamReader(stream, Encoding.UTF8))
+                    return reader.ReadToEnd();
             }
         }
 
